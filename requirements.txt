@@ -1,6 +1,4 @@
+modelscope
 fastapi
 uvicorn
-torch
-transformers
-accelerate
-modelscope
+transformers>=4.37.0

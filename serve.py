@@ -1,14 +1,14 @@
 import os
-import torch
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from pydantic import BaseModel
-from transformers import AutoTokenizer, AutoModelForCausalLM
+from vllm import LLM, SamplingParams
+from transformers import AutoTokenizer
 
-# ✅ run 阶段禁止联网：强制离线模式
+# 1. 强制离线模式
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
 os.environ["HF_DATASETS_OFFLINE"] = "1"
 
-# 这个路径必须和 download_model.py 里的 TARGET_DIR 一致
+# 模型路径 (必须与 download_model.py 下载路径一致)
 MODEL_DIR = "/app/local-model/merged_16bit"
 
 app = FastAPI()
@@ -16,81 +16,94 @@ app = FastAPI()
 class PredictRequest(BaseModel):
     prompt: str
 
-# 全局变量，懒加载
+# 全局变量
+llm_engine = None
 tokenizer = None
-model = None
+sampling_params = None
 
-def load_model():
-    global tokenizer, model
-    if tokenizer is not None and model is not None:
+def init_model():
+    """
+    初始化 vLLM 引擎
+    """
+    global llm_engine, tokenizer, sampling_params
+    
+    if llm_engine is not None:
         return
 
-    print(f"Loading model from {MODEL_DIR}...")
+    print("==> Initializing vLLM Engine (v0.11.0)...")
     
-    # 加载 Tokenizer
+    # 1. 加载 Tokenizer (用于正确处理 Qwen2.5 的对话模板)
     tokenizer = AutoTokenizer.from_pretrained(
-        MODEL_DIR,
-        trust_remote_code=True,
-        local_files_only=True
+        MODEL_DIR, 
+        trust_remote_code=True
     )
 
-    # 加载模型 (BF16 + Flash Attention 如果可用)
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL_DIR,
-        torch_dtype=torch.bfloat16,
-        device_map="auto",
+    # 2. 初始化 vLLM 引擎
+    # max_model_len: 限制上下文长度防止 OOM，Qwen2.5 支持很长，但在评测中 4096 足够
+    llm_engine = LLM(
+        model=MODEL_DIR,
         trust_remote_code=True,
-        local_files_only=True
+        gpu_memory_utilization=0.9, # 占用 90% 显存
+        max_model_len=4096, 
+        tensor_parallel_size=1,     # 单卡运行
+        dtype="bfloat16",           # 5090 支持 bf16
     )
-    model.eval()
-    print("Model loaded successfully.")
+
+    # 3. 设置采样参数
+    # stop_token_ids: 这一点对准确率至关重要，防止模型停不下来
+    stop_tokens = [tokenizer.eos_token_id]
+    
+    # 尝试添加 Qwen 特有的停止符 <|im_end|> 等
+    if hasattr(tokenizer, "additional_special_tokens_ids"):
+        stop_tokens.extend(tokenizer.additional_special_tokens_ids)
+
+    sampling_params = SamplingParams(
+        temperature=0.7,      # 0.7 适合问答，既有创造性又不会太发散
+        top_p=0.9,
+        max_tokens=1024,      # 允许生成的最大长度
+        stop_token_ids=stop_tokens
+    )
+    
+    print("==> vLLM Engine Initialized.")
+
+# 在应用启动时加载模型，避免首次请求超时
+@app.on_event("startup")
+async def startup_event():
+    init_model()
 
 @app.get("/")
 def root():
-    return {"status": "ok", "model": "qwen2.5-1.5b-finetuned"}
+    return {"status": "ok", "engine": "vllm-0.11.0"}
 
 @app.post("/predict")
-def predict(req: PredictRequest):
-    load_model()
-
+async def predict(req: PredictRequest):
+    # 1. 校验输入
     prompt = req.prompt.strip()
     if not prompt:
         return {"response": ""}
 
-    # 构造对话历史
+    # 2. 应用 Chat Template (准确率提升的关键！)
+    # 将用户问题转化为 Qwen2.5 训练时的标准格式: <|im_start|>system...<|im_start|>user...
     messages = [
         {"role": "system", "content": "你是GPU编程教材助教，请用清晰准确的方式回答。"},
         {"role": "user", "content": prompt}
     ]
-
-    # 使用 Qwen 的模板处理
-    text = tokenizer.apply_chat_template(
-        messages,
-        tokenize=False,
+    
+    prompt_token_ids = tokenizer.apply_chat_template(
+        messages, 
+        tokenize=True, 
         add_generation_prompt=True
     )
 
-    inputs = tokenizer([text], return_tensors="pt").to(model.device)
+    # 3. vLLM 推理
+    # 这里的 generate 是阻塞调用，但在 Docker 容器单 workers 模式下效率很高
+    outputs = llm_engine.generate(
+        prompt_token_ids=[prompt_token_ids],
+        sampling_params=sampling_params,
+        use_tqdm=False
+    )
 
-    # 推理参数
-    with torch.no_grad():
-        output_ids = model.generate(
-            **inputs,
-            max_new_tokens=512,  # 适当增加长度
-            temperature=0.3,     # 稍微降低温度，让回答更稳
-            top_p=0.9,
-            do_sample=True
-        )
-
-    # 解码
-    full_response = tokenizer.decode(output_ids[0], skip_special_tokens=True)
+    # 4. 提取结果
+    generated_text = outputs[0].outputs[0].text
     
-    # 提取回答部分（Qwen2.5 的模板通常处理得很好，这里做个简单清洗）
-    # 如果 full_response 包含了 prompt，我们需要截断它
-    # 但是 apply_chat_template 输出的 text 和 skip_special_tokens 的 decode 格式可能不完全匹配
-    # 最稳妥的方法是看 output_ids 里新生成的部分
-    
-    generated_ids = output_ids[0][len(inputs.input_ids[0]):]
-    response_text = tokenizer.decode(generated_ids, skip_special_tokens=True)
-
-    return {"response": response_text.strip()}
+    return {"response": generated_text.strip()}
