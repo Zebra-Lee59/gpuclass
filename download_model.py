@@ -1,93 +1,48 @@
-cat > download_model.py <<'PY'
 import os
-import traceback
-import torch
-from transformers import AutoTokenizer, AutoModelForCausalLM
+import shutil
+from modelscope import snapshot_download
 
-# build 阶段允许联网：优先 hf-mirror
-os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-
-BASE_MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
-ADAPTER_DIR = "/app/lora_adapter"
-OUT_DIR = "/app/local-model/merged_16bit"
-CACHE_DIR = "/app/local-model/hf_cache"
-
-def download_with_hf():
-    from huggingface_hub import snapshot_download
-    print("==> [HF] snapshot_download base model:", BASE_MODEL)
-    snapshot_download(
-        repo_id=BASE_MODEL,
-        revision="main",
-        cache_dir=CACHE_DIR,
-        local_files_only=False,
-    )
-    print("==> [HF] download done.")
-
-def download_with_modelscope():
-    from modelscope import snapshot_download
-    print("==> [ModelScope] snapshot_download base model:", BASE_MODEL)
-    snapshot_download(
-        model_id=BASE_MODEL,
-        cache_dir=CACHE_DIR,
-        revision="master",
-    )
-    print("==> [ModelScope] download done.")
+# 这是 serve.py 预期的模型路径，请勿更改
+TARGET_DIR = "/app/local-model/merged_16bit"
+# 你的 ModelScope 模型 ID
+MODEL_ID = "BojackLee/gpuclass"
 
 def main():
-    os.makedirs("/app/local-model", exist_ok=True)
-    if os.path.exists(os.path.join(OUT_DIR, "config.json")):
-        print("✅ Found merged model already exists. Skip downloading/merging.")
-        return
+    print(f"==> [Build Stage] Starting download from ModelScope: {MODEL_ID}")
 
-    # 1) 下载 base 模型
+    # 1. 使用 ModelScope 下载模型
+    # cache_dir 指定临时缓存目录
     try:
-        download_with_hf()
-    except Exception:
-        print("⚠️ HF download failed, fallback to ModelScope.")
-        traceback.print_exc()
-        download_with_modelscope()
-
-    # 2) 加载 base 模型并合并 LoRA（CPU 上合并，build 环境更稳）
-    print("==> Loading base model...")
-    tokenizer = AutoTokenizer.from_pretrained(
-        BASE_MODEL,
-        cache_dir=CACHE_DIR,
-        trust_remote_code=True,
-    )
-
-    # fp16 CPU 不行就回退 fp32
-    try:
-        model = AutoModelForCausalLM.from_pretrained(
-            BASE_MODEL,
-            cache_dir=CACHE_DIR,
-            device_map="cpu",
-            torch_dtype=torch.float16,
-            trust_remote_code=True,
+        download_path = snapshot_download(
+            MODEL_ID,
+            cache_dir='/app/model_cache',
+            revision='master' 
         )
-    except Exception:
-        print("⚠️ fp16 load failed, fallback to fp32.")
-        model = AutoModelForCausalLM.from_pretrained(
-            BASE_MODEL,
-            cache_dir=CACHE_DIR,
-            device_map="cpu",
-            torch_dtype=torch.float32,
-            trust_remote_code=True,
-        )
+        print(f"==> Download successful. Temporary path: {download_path}")
+    except Exception as e:
+        print(f"!! Download Failed: {e}")
+        raise e
 
-    print("==> Loading LoRA adapter:", ADAPTER_DIR)
-    from peft import PeftModel
-    model = PeftModel.from_pretrained(model, ADAPTER_DIR)
+    # 2. 将下载的模型移动到 TARGET_DIR
+    # 这样 serve.py 就可以直接加载，不需要关心 ModelScope 的缓存结构
+    print(f"==> Moving model files to fixed path: {TARGET_DIR}")
+    
+    if os.path.exists(TARGET_DIR):
+        shutil.rmtree(TARGET_DIR)
+    
+    # 将下载的文件夹内容复制到目标目录
+    shutil.copytree(download_path, TARGET_DIR)
 
-    print("==> Merging adapter into base...")
-    model = model.merge_and_unload()
-
-    print("==> Saving merged model to:", OUT_DIR)
-    os.makedirs(OUT_DIR, exist_ok=True)
-    model.save_pretrained(OUT_DIR, safe_serialization=True)
-    tokenizer.save_pretrained(OUT_DIR)
-
-    print("✅ Build-stage model preparation done!")
+    # 3. 验证文件
+    print(f"==> Verifying contents of {TARGET_DIR}:")
+    files = os.listdir(TARGET_DIR)
+    print(files)
+    
+    if "model.safetensors" in files and "config.json" in files:
+        print("✅ Model prepared successfully for offline inference!")
+    else:
+        # 有些模型可能是 .bin，只要有权重文件就行
+        print("⚠️ Warning: Standard model files check. Please ensure weights exist.")
 
 if __name__ == "__main__":
     main()
-PY
