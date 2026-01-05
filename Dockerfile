@@ -1,28 +1,19 @@
-# 使用一个轻量的Python基础镜像
-
-# for GPU
 FROM swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/vllm/vllm-openai:v0.11.0
 
-# 清除原有的ENTRYPOINT,非常重要，避免CMD被覆盖
 ENTRYPOINT []
-
-# 设置工作目录
 WORKDIR /app
 
+# 1) 依赖层缓存
+COPY requirements.txt .
+RUN pip config set global.index-url https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple \
+ && pip install --no-cache-dir -r requirements.txt
+
+# 2) 先拷贝下载脚本并下载模型（避免被后续 COPY . . 影响缓存）
 COPY download_model.py .
 RUN python3 download_model.py
 
-# 复制依赖文件并安装依赖
-# 这一步单独做可以利用Docker的层缓存机制，如果requirements.txt不变，则不会重新安装
-COPY requirements.txt .
-RUN pip config set global.index-url https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
-RUN pip install --no-cache-dir -r requirements.txt
-
-# 声明容器对外暴露的端口
-EXPOSE 8000
-
+# 3) 再拷贝其余代码/资源
 COPY . .
 
-# 容器启动时运行的命令
-# 使用uvicorn启动FastAPI服务，并监听所有网络接口的8000端口
+EXPOSE 8000
 CMD ["uvicorn", "serve:app", "--host", "0.0.0.0", "--port", "8000"]
